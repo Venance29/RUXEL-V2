@@ -1,0 +1,270 @@
+# SPÉCIFICATIONS TECHNIQUES — RUXEL : GÉNÉRATEUR DE POPULATION CIBLE SYNTHÉTIQUE
+
+**Date du document source :** 27 novembre 2026  
+**Statut des données :** Données fictives générées par un modèle mathématique à graine fixe (`42`), avec des hypothèses de départ devant être remplacées ou recalées par des sources réelles. Seul l'effectif de `77` mairies correspond aux 77 communes réelles du Bénin ; les autres effectifs, budgets et prix sont des hypothèses.
+
+---
+
+## 1. Objectif et Principes Fondamentaux
+
+Ruxel simule la demande d'un produit avant son lancement. Le moteur de simulation requiert des profils de clients types caractérisés par des paramètres numériques (sensibilité au prix, exigence, usage, besoin, capacité à payer, etc.). En l'absence d'enquête de terrain, le système génère une base de clients synthétiques (une ligne par client), puis l'agrège par segment pour alimenter la section `clients_types` du profil JSON du moteur Ruxel.
+
+La génération repose sur un hasard contrôlé (« ni aléatoire, ni inventé à la main ») régi par trois règles strictes :
+1. **Graine fixe (`GRAINE = 42`) :** L'utilisation d'une même graine garantit la reproductibilité exacte (deux générations successives produisent des données strictement identiques).
+2. **Lois de probabilité choisies :** Chaque variable suit une distribution adaptée à sa nature mathématique et métier (ex. : asymétrique positive pour un budget, bornée entre 0 et 100 pour une note).
+3. **Corrélations imposées :** Les variables sont liées entre elles via une matrice de corrélation pour éviter les profils incohérents (ex. : un besoin fort est corrélé négativement à la satisfaction actuelle).
+
+---
+
+## 2. Architecture en 4 Couches
+
+| Couche | Rôle | Outil mathématique |
+| :--- | :--- | :--- |
+| **1. Segments** | Définir qui est la cible : effectifs et caractéristiques de départ de chaque groupe. | Effectifs et paramètres tirés de sources officielles (ou hypothèses explicitement signalées). |
+| **2. Variables** | Modéliser les traits de chaque client : budget, besoin, ouverture au changement, délai, etc. | Lois Log-normale, Beta, Poisson (ou Weibull, Bernoulli, catégorielle) selon la nature de la variable. |
+| **3. Corrélations** | Lier les variables entre elles de façon réaliste. | Copule gaussienne : matrice de corrélation $C$ et décomposition de Cholesky ($C = L \cdot L^T$). |
+| **4. Achat** | Décider si le client achète à un prix donné. | Consentement à payer (formule log-normale) : achat déclenché si $\text{CAP} \ge \text{prix}$. |
+
+---
+
+## 3. Mécanique Algorithmique de Génération (Étape par Étape)
+
+Pour chaque segment $s$ d'effectif $n$ (avec $k = 6$ variables corrélées dans le cas de référence), le générateur exécute l'algorithme suivant :
+
+1. **Initialisation du générateur pseudo-aléatoire :** Initialiser `rng` avec la graine fixe (`GRAINE = 42`).
+2. **Décomposition de Cholesky :** Calculer la matrice triangulaire inférieure $L$ telle que $C = L \cdot L^T$, où $C$ est la matrice de corrélation imposée ($6 \times 6$).
+3. **Tirage normal indépendant :** Tirer une matrice $\epsilon$ de dimension $(n, 6)$ suivant une loi normale centrée réduite $\mathcal{N}(0, 1)$.
+4. **Application des corrélations :** Multiplier $\epsilon$ par la transposée de $L$ :
+   $$z = \epsilon \cdot L^T$$
+   Les $6$ colonnes de $z$ suivent désormais une loi normale centrée réduite avec la structure de corrélation $C$.
+5. **Transformation en probabilités uniformes :** Appliquer la fonction de répartition de la loi normale standard $\Phi$ à chaque élément de $z$ :
+   $$u = \Phi(z)$$
+   Chaque colonne de $u$ est uniformément distribuée sur $[0, 1]$ tout en conservant la structure de dépendance de la copule gaussienne.
+6. **Application des lois marginales cibles (Quantiles inverses) :** Appliquer l'inverse de la fonction de répartition $F^{-1}(u)$ propre à chaque variable pour obtenir la valeur brute $x$, puis appliquer les arrondis et bornes métier :
+   * **Budget annuel ($z_0$) :** $x_{\text{budget}} = \text{round}\left(\exp(\mu_{\text{budget}} + \sigma_{\text{budget}} \cdot z_{:, 0}), -4\right)$ (arrondi à la dizaine de milliers de F CFA).
+   * **Points de collecte ($z_1$) :** $x_{\text{points}} = \text{round}\left(\max\left(1, \exp(\mu_{\text{points}} + \sigma_{\text{points}} \cdot z_{:, 1})\right)\right)$ (entier $\ge 1$).
+   * **Besoin ($u_2$) :** $x_{\text{besoin}} = \text{round}\left(F_{\text{Beta}(a,b)}^{-1}(u_{:, 2}) \times 100\right)$ (entier dans $[0, 100]$).
+   * **Satisfaction actuelle ($u_3$) :** $x_{\text{satisf}} = \text{round}\left(F_{\text{Beta}(a,b)}^{-1}(u_{:, 3}) \times 100\right)$ (entier dans $[0, 100]$).
+   * **Aisance technologique ($u_4$) :** $x_{\text{techno}} = \text{round}\left(F_{\text{Beta}(a,b)}^{-1}(u_{:, 4}) \times 100\right)$ (entier dans $[0, 100]$).
+   * **Ouverture au changement ($u_5$) :** $x_{\text{ouverture}} = \text{round}\left(F_{\text{Beta}(a,b)}^{-1}(u_{:, 5}) \times 100\right)$ (entier dans $[0, 100]$).
+7. **Génération du délai de décision (variable indépendante) :** Tirer un vecteur normal indépendant $\epsilon_{\text{délai}} \sim \mathcal{N}(0, 1)$ de taille $n$ :
+   $$x_{\text{délai}} = \text{round}\left(\exp(\ln(60) + 0,6 \cdot \epsilon_{\text{délai}})\right)$$
+8. **Calcul du Consentement à Payer (CAP) :** Tirer un vecteur de bruit indépendant $\epsilon_{\text{bruit}} \sim \mathcal{N}(0, 1)$ de taille $n$ et calculer :
+   $$\text{CAP} = \text{round}\left(\text{PRIX\_BASE} \times \text{wtp0} \times \exp\left(0,35 \cdot (z_{:, 2} - z_{:, 3}) + 0,25 \cdot z_{:, 0} + 0,15 \cdot \epsilon_{\text{bruit}}\right) \times \left(0,6 + 0,8 \times \frac{x_{\text{besoin}}}{100}\right), -3\right)$$
+   *(Arrondi au millier de F CFA).*
+9. **Règle d'achat et courbe de demande :** Pour tout prix proposé $P$, un client achète si et seulement si $\text{CAP} \ge P$. La part d'acheteurs est la moyenne empirique de cette condition sur l'échantillon.
+
+---
+
+## 4. Cas de Référence : La Poubelle Intelligente
+
+### 4.1 Paramètres des Trois Segments (`PRIX_BASE = 150 000 F`)
+
+| Segment | Effectif ($n$) | Origine de l'effectif | Budget annuel visé (médiane) | $\sigma_{\text{budget}}$ | Points de collecte (médiane visée) | $\sigma_{\text{points}}$ | $\text{wtp0}$ |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Mairie** | 77 | 77 communes du Bénin (réel) | 40 000 000 F ($\mu = \ln(40\times 10^6)$) | 0,9 | $e^{3,6} \approx 37$ ($\mu = 3,6$) | 0,7 | 0,9 |
+| **Entreprise de collecte** | 25 | Fictif, à remplacer par un recensement | 25 000 000 F ($\mu = \ln(25\times 10^6)$) | 0,8 | $e^{4,4} \approx 81$ ($\mu = 4,4$) | 0,6 | 1,0 |
+| **Université** | 15 | Fictif, à remplacer par un recensement | 15 000 000 F ($\mu = \ln(15\times 10^6)$) | 0,7 | $e^{3,0} \approx 20$ ($\mu = 3,0$) | 0,5 | 0,8 |
+
+*Effectif total de la base : $77 + 25 + 15 = 117$ clients.*
+
+### 4.2 Spécification des Variables et Lois Marginales
+
+| Variable | Signification | Loi | Paramètres | Justification du choix |
+| :--- | :--- | :--- | :--- | :--- |
+| **Budget annuel** | Argent dont dispose le client pour ce type de dépense | Log-normale | Médiane ($\exp(\mu)$) et $\sigma$ par segment ($\sigma$ de $0,7$ à $0,9$) | Beaucoup de petits budgets, quelques très gros : loi asymétrique et toujours positive. |
+| **Points de collecte** | Nombre de bacs à équiper | Log-normale (min. 1) | $\mu$ de $3,0$ à $4,4$ ; $\sigma$ de $0,5$ à $0,7$ | Même forme asymétrique ; lié positivement au budget. |
+| **Besoin** | Intensité du problème (0-100) | $\text{Beta}(4 ; 2,5)$ | Moyenne théorique = $61,5$ ($4 / 6,5$) | La loi Beta est bornée entre 0 et 1, souple dans sa forme ; moyenne = $a/(a+b)$. |
+| **Satisfaction actuelle** | Contentement avec la solution en place (0-100) | $\text{Beta}(3 ; 3)$ | Moyenne théorique = $50,0$ ($3 / 6$) | Symétrique : autant de satisfaits que d'insatisfaits au départ. |
+| **Aisance technologique** | Capacité à utiliser un objet connecté (0-100) | $\text{Beta}(3 ; 2,5)$ | Moyenne théorique = $54,5$ ($3 / 5,5$) | Légèrement au-dessus du milieu. |
+| **Ouverture au changement** | Rapidité à essayer une nouveauté (0-100) | $\text{Beta}(2,5 ; 3)$ | Moyenne théorique = $45,5$ ($2,5 / 5,5$) | Légèrement en dessous du milieu : la nouveauté constitue un frein. |
+| **Délai de décision** | Jours entre l'intérêt et la commande | Log-normale | Médiane = $60\text{ j}$ ($\mu = \ln(60)$), $\sigma = 0,6$ | Une durée est strictement positive et étalée vers les grandes valeurs. |
+| **Consentement à payer** | Prix maximum que le client accepte | Formule log-normale (voir 4.4) | Base = $150\,000\text{ F}$ | Calculé déterministiquement et stochastiquement à partir des autres variables. |
+
+### 4.3 Matrice de Corrélation Imposée ($C$)
+
+| Variable | Budget | Points | Besoin | Satisf. | Techno | Ouverture |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Budget** | 1,0 | +0,5 | +0,2 | +0,1 | +0,3 | +0,3 |
+| **Points** | +0,5 | 1,0 | +0,5 | -0,2 | +0,2 | +0,1 |
+| **Besoin** | +0,2 | +0,5 | 1,0 | -0,5 | +0,1 | +0,2 |
+| **Satisf.** | +0,1 | -0,2 | -0,5 | 1,0 | 0,0 | -0,3 |
+| **Techno** | +0,3 | +0,2 | +0,1 | 0,0 | 1,0 | +0,5 |
+| **Ouverture** | +0,3 | +0,1 | +0,2 | -0,3 | +0,5 | 1,0 |
+
+**Justifications métier des corrélations principales :**
+* **Budget et points de collecte (`+0,5`) :** Une grande commune dispose d'un budget plus élevé et d'un plus grand nombre de bacs à équiper.
+* **Besoin et points de collecte (`+0,5`) :** Plus il y a de bacs à gérer, plus la problématique des déchets est intense.
+* **Besoin et satisfaction actuelle (`-0,5`) :** Lorsque la solution actuelle fonctionne mal, le besoin d'une alternative est fort.
+* **Techno et ouverture (`+0,5`) :** Un client à l'aise avec la technologie adopte plus facilement une nouveauté.
+* **Satisfaction et ouverture (`-0,3`) :** Un client déjà satisfait de l'existant change moins volontiers.
+
+### 4.4 Décomposition de la Formule du Consentement à Payer (CAP)
+
+$$\text{CAP} = 150\,000 \times \text{wtp0} \times \exp\left(0,35 \cdot (z_{\text{besoin}} - z_{\text{satisf}}) + 0,25 \cdot z_{\text{budget}} + 0,15 \cdot \epsilon\right) \times \left(0,6 + 0,8 \times \frac{\text{besoin}}{100}\right)$$
+
+* **$150\,000 \times \text{wtp0}$ :** Prix de base ajusté au coefficient du segment.
+* **$0,35 \cdot (z_{\text{besoin}} - z_{\text{satisf}})$ :** Prime de douleur — un client ayant un besoin élevé et une faible satisfaction actuelle accepte de payer davantage.
+* **$0,25 \cdot z_{\text{budget}}$ :** Effet revenu — un client plus riche que la médiane de son segment accepte un prix supérieur.
+* **$0,15 \cdot \epsilon$ :** Terme d'aléa individuel (humeur, contexte de négociation), volontairement maintenu faible ($\epsilon \sim \mathcal{N}(0, 1)$).
+* **$(0,6 + 0,8 \times \text{besoin} / 100)$ :** Multiplicateur linéaire borné entre $0,6$ (besoin = 0) et $1,4$ (besoin = 100).
+
+---
+
+## 5. Résultats Empiriques de Référence (`GRAINE = 42`)
+
+### 5.1 Résumé Statistique par Segment
+
+| Segment | Clients | Budget médian | Points (méd.) | Besoin (moy.) | Satisf. (moy.) | Ouvert. (moy.) | Délai (méd.) | Consent. à payer (méd.) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Mairie** | 77 | 36 100 000 F | 34 | 61 | 51 | 46 | 58 j | 140 000 F |
+| **Entreprise de collecte** | 25 | 31 000 000 F | 76 | 57 | 54 | 46 | 62 j | 162 000 F |
+| **Université** | 15 | 12 060 000 F | 18 | 53 | 56 | 43 | 63 j | 97 000 F |
+
+### 5.2 Échantillon de Contrôle (8 Clients Tirés de la Base de 117 Lignes)
+
+| Segment | Budget annuel | Points | Besoin | Satisf. | Techno | Ouvert. | Délai | Consent. à payer |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Entreprise de collecte** | 94 930 000 F | 76 | 69 | 60 | 47 | 52 | 70 j | 291 000 F |
+| **Mairie** | 274 890 000 F | 61 | 59 | 47 | 79 | 83 | 192 j | 232 000 F |
+| **Mairie** | 36 100 000 F | 21 | 40 | 73 | 68 | 54 | 117 j | 53 000 F |
+| **Mairie** | 189 560 000 F | 37 | 56 | 74 | 73 | 49 | 10 j | 107 000 F |
+| **Entreprise de collecte** | 104 270 000 F | 251 | 64 | 70 | 79 | 59 | 55 j | 173 000 F |
+| **Entreprise de collecte** | 46 580 000 F | 156 | 45 | 24 | 79 | 83 | 62 j | 188 000 F |
+| **Mairie** | 18 170 000 F | 25 | 29 | 39 | 87 | 40 | 39 j | 62 000 F |
+| **Mairie** | 34 680 000 F | 18 | 25 | 63 | 51 | 70 | 78 j | 48 000 F |
+
+### 5.3 Courbe de Demande et Élasticité-Prix
+
+**Taux de pénétration global (Ensemble des 117 clients) selon le prix :**
+
+| Prix | 50 k | 80 k | 100 k | 120 k | 150 k | 200 k | 250 k | 300 k |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Part qui achète** | 91% | 77% | 69% | 61% | 44% | 29% | 17% | 11% |
+
+**Élasticité-prix par segment (mesurée autour de la médiane du consentement à payer) :**
+* **Mairie :** $-1,55$
+* **Entreprise de collecte :** $-1,31$
+* **Université :** $-0,67$ *(Attention : résultat instable car calculé sur un effectif de seulement 15 clients).*
+
+---
+
+## 6. Validation, Tests Automatisés et Intégration Ruxel
+
+### 6.1 Batterie de Tests de Cohérence Obligatoires (`pytest`)
+
+| Test | Critère de validation | Résultat sur le cas de référence | Passé |
+| :--- | :--- | :--- | :--- |
+| **Reproductibilité** | Deux générations avec la graine `42` donnent exactement la même base | Identiques | OUI |
+| **Bornes** | Notes dans $[0, 100]$, consentement strictement positif, au moins $1$ point de collecte | Respectées | OUI |
+| **Moyennes** | Moyenne empirique globale à moins de $2$ erreurs-types de la moyenne théorique Beta | Besoin : $59,4$ (théorie $61,5$) ; Satisf. : $52,0$ ($50,0$) ; Techno : $54,5$ ($54,5$) ; Ouverture : $45,5$ ($45,5$) | OUI |
+| **Signes des corrélations** | Même signe que la matrice imposée pour toute corrélation avec $\vert{}r\vert{} \ge 0,3$ | Tous conformes | OUI |
+| **Écart des corrélations** | Écart maximal entre corrélation obtenue et corrélation imposée | $0,19$ (acceptable pour $N = 117$, erreur-type $\approx 0,09$) | OUI |
+| **Demande décroissante** | La part d'acheteurs diminue de manière monotone lorsque le prix augmente ($10$ prix testés) | Décroissante | OUI |
+
+### 6.2 Limites et Gouvernance des Données
+* **Niveau de confiance :** Tant qu'aucune enquête terrain ne recale les hypothèses, le niveau de confiance affiché dans Ruxel doit rester marqué comme **« basse »**.
+* **Traçabilité :** Chaque statistique d'entrée (effectif, budget, prix) doit porter le statut `SOURCÉ` (avec organisme, titre, année, lien) ou `HYPOTHÈSE`.
+* **Taille d'échantillon :** Les segments de moins de `30` clients (ex. : `15` universités) génèrent des moyennes et élasticités instables et doivent déclencher une alerte dans l'interface. Une enquête réelle de `30` répondants par segment est recommandée pour calibrer les poids ($0,35$ ; $0,25$ ; $0,15$).
+
+### 6.3 Export JSON vers le Moteur Ruxel (`clients_types`)
+
+Le moteur Ruxel n'ingère pas les 117 lignes individuelles mais un objet JSON agrégé par segment au format :
+```json
+{
+  "id": "string",
+  "nom": "string",
+  "sensibilite_prix": 0,
+  "exigence": 0,
+  "usage_semaine": 0
+}
+
+Règle de calcul de sensibilite_prix (échelle 0–100) :$$\text{sensibilite\_prix} = \min\left(100,\; 100 \times \frac{|\text{élasticité}|}{2,5}\right)$$SegmentÉlasticité mesuréesensibilite_prix (0-100)Mairie-1,5562Entreprise de collecte-1,3152Université-0,6727Note d'extension : Les champs exigence (échelle 0-100) et usage_semaine (comptage) nécessitent deux colonnes supplémentaires dans la base générée : l'exigence de qualité via une loi Beta et la fréquence d'usage hebdomadaire via une loi de Poisson.7. Méthodologie Générique pour Nouveaux Projets7.1 Guide de Choix et Calibrage des Lois MarginalesType de variableExemplesLoi conseilléeRègle de calibrageQuantité positive très inégaleRevenu, budget, chiffre d'affairesLog-normaleMédiane = $\exp(\mu) \implies \mu = \ln(\text{médiane})$. Ex. : $40\text{ M F} \implies \mu = \ln(40\,000\,000)$.Note ou indice borné (0-100, 0-1)Besoin, satisfaction, confianceBeta($a, b$)Moyenne = $\frac{a}{a+b}$. Ex. : pour viser $0,6$ avec $a+b=6$, prendre $a=3,6$ et $b=2,4$. Plus $a+b$ est grand, plus la dispersion est faible.ComptageAchats par semaine, nombre de bacs, salariésPoisson (ou binomiale négative si très dispersé)Paramètre $\lambda$ égal à la moyenne visée.DuréeDélai de décision, durée d'utilisationLog-normale ou WeibullLog-normale : $\mu = \ln(\text{médiane})$.Oui / nonPossède un smartphone, a déjà achetéBernoulliProbabilité $p$ tirée d'une statistique.Note de 1 à 5Réponses d'enquêteProbit ordonnéVariable continue découpée par seuils.Choix parmi des catégoriesCritère décisif : prix, qualité, rapiditéLoi catégorielleVecteur de probabilités dont la somme vaut $100\%$.7.2 Workflow de Production en 10 Étapes#ÉtapeLivrable produitResponsable1Définir les segments : qui utilise, qui paie, qui décide.Liste de 2 à 4 segments avec effectif estimé.Équipe2Choisir 6 à 8 paramètres de besoin utiles au produit (parmi la liste des 18 paramètres).Liste de variables avec unité et échelle.Équipe3Chercher des ancrages réels : statistique officielle ou étude pour chaque moyenne.Tableau variable → valeur → source → année, ou HYPOTHÈSE.Équipe + IA (à vérifier)4Choisir la loi de chaque variable (voir 7.1).Tableau variable → loi → paramètres → justification.IA, validé par l'équipe5Fixer la matrice de corrélation : signe, force, raison.Matrice $6 \times 6$ justifiée ligne par ligne.IA, validé par l'équipe6Écrire le modèle d'achat (consentement à payer) et le prix de référence.Formule + hypothèse de prix.IA, validé par l'équipe7Générer la base avec une graine fixe.Script Python et fichier CSV.IA8Tester : moyennes, signes, bornes, demande décroissante, reproductibilité.Tests automatiques réussis.IA9Agréger par segment et exporter vers le profil JSON du moteur.Fichier clients_types du profil.IA10Documenter : hypothèses, sources, limites, date.Fiche d'une page pour le dossier et le pitch.Équipe7.3 Sources de Données Recommandées (Contexte Bénin / UEMOA)INStaD (Bénin) : Recensement, enquêtes auprès des ménages, comptes nationaux.Banque mondiale et FMI : Revenu, population, urbanisation.GSMA et ARCEP Bénin : Possession de téléphone, accès à Internet, mobile money.UIT : Usage d'Internet et des services numériques.Enquêtes harmonisées sur les conditions de vie des ménages (UEMOA) : Revenus et dépenses des ménages.Terrain direct (Mairies, universités, associations professionnelles) : Effectifs, budgets, nombre de points de collecte.
+9. Modèle de Base de Données Suggéré (Supabase / PostgreSQL)
+Pour persister les configurations de simulation, les ancrages documentaires, les populations synthétiques générées, les résultats de tests et les exports Ruxel dans Supabase, implémenter le schéma relationnel suivant :
+
+Table 1 : simulation_projects
+Stocke les métadonnées globales de chaque projet de simulation.
+
+Colonne	Type SQL	Contraintes / Défaut	Description
+id	uuid	PRIMARY KEY DEFAULT gen_random_uuid()	Identifiant unique du projet.
+name	text	NOT NULL	Nom du projet (ex. : "Poubelle intelligente").
+product_description	text		Description fonctionnelle du produit testé.
+country_zone	text	DEFAULT 'Bénin'	Zone géographique cible.
+base_price	numeric(12, 2)	NOT NULL	Prix de référence en F CFA (ex. : 150000).
+random_seed	integer	NOT NULL DEFAULT 42	Graine aléatoire pour garantir la reproductibilité.
+confidence_level	text	CHECK (confidence_level IN ('basse', 'moyenne', 'haute')) DEFAULT 'basse'	Niveau de confiance affiché par Ruxel.
+correlation_matrix	jsonb	NOT NULL	Matrice N×N des corrélations imposées et justifications.
+wtp_formula_config	jsonb	NOT NULL	Coefficients de la formule CAP (ex. : {"w_besoin_satisf": 0.35, "w_budget": 0.25, "w_noise": 0.15, "base_mult": 0.6, "need_mult": 0.8}).
+created_at	timestamptz	DEFAULT now()	Date de création.
+Table 2 : target_segments
+Stocke la configuration mathématique et la traçabilité de chaque segment client d'un projet.
+
+Colonne	Type SQL	Contraintes / Défaut	Description
+id	uuid	PRIMARY KEY DEFAULT gen_random_uuid()	Identifiant unique du segment.
+project_id	uuid	REFERENCES simulation_projects(id) ON DELETE CASCADE	Lien vers le projet parent.
+slug	text	NOT NULL	Identifiant technique pour l'export JSON Ruxel.
+name	text	NOT NULL	Nom affiché (ex. : "Mairie", "Université").
+headcount	integer	NOT NULL CHECK (headcount > 0)	Effectif n du segment (ex. : 77).
+headcount_status	text	CHECK (headcount_status IN ('SOURCÉ', 'HYPOTHÈSE'))	Statut de fiabilité de l'effectif.
+headcount_source	text		Source officielle (organisme, titre, année, lien) ou justification.
+wtp0	numeric(5, 3)	NOT NULL DEFAULT 1.0	Coefficient multiplicateur de consentement à payer (ex. : 0.9).
+small_sample_warning	boolean	GENERATED ALWAYS AS (headcount < 30) STORED	Alerte automatique si effectif <30 clients.
+Table 3 : segment_variable_configs
+Stocke les paramètres des lois de probabilité et les ancrages sources pour chaque variable et segment.
+
+Colonne	Type SQL	Contraintes / Défaut	Description
+id	uuid	PRIMARY KEY DEFAULT gen_random_uuid()	Identifiant unique.
+segment_id	uuid	REFERENCES target_segments(id) ON DELETE CASCADE	Lien vers le segment.
+variable_name	text	NOT NULL	Nom de la variable (budget, points, besoin, satisf, techno, ouverture, delai, exigence, usage_semaine).
+distribution_type	text	CHECK (distribution_type IN ('lognormal', 'beta', 'poisson', 'weibull', 'bernoulli', 'categorical'))	Loi statistique appliquée.
+param_1	numeric(14, 6)	NOT NULL	Paramètre μ (log-normale), a (Beta) ou λ (Poisson).
+param_2	numeric(14, 6)		Paramètre σ (log-normale) ou b (Beta).
+target_value	numeric(14, 2)		Moyenne ou médiane métier visée (ex. : 40000000).
+unit	text		Unité de mesure (ex. : 'F CFA', 'bacs', '0-100', 'jours').
+data_status	text	CHECK (data_status IN ('SOURCÉ', 'HYPOTHÈSE'))	Indique si l'ancrage provient d'une étude ou d'une hypothèse.
+source_citation	text		Référence bibliographique ou lien de la donnée source.
+Table 4 : synthetic_clients
+Stocke les individus générés (équivalent des 117 lignes exportées en CSV).
+
+Colonne	Type SQL	Contraintes / Défaut	Description
+id	uuid	PRIMARY KEY DEFAULT gen_random_uuid()	Identifiant unique du client synthétique.
+project_id	uuid	REFERENCES simulation_projects(id) ON DELETE CASCADE	Lien vers le projet.
+segment_id	uuid	REFERENCES target_segments(id) ON DELETE CASCADE	Lien vers le segment d'appartenance.
+annual_budget_f	numeric(14, 2)	NOT NULL	Budget annuel généré en F CFA.
+collection_points	integer	NOT NULL CHECK (collection_points >= 1)	Nombre de points de collecte (≥1).
+need_score	integer	NOT NULL CHECK (need_score BETWEEN 0 AND 100)	Note de besoin (0−100).
+current_satisfaction	integer	NOT NULL CHECK (current_satisfaction BETWEEN 0 AND 100)	Note de satisfaction actuelle (0−100).
+tech_comfort	integer	NOT NULL CHECK (tech_comfort BETWEEN 0 AND 100)	Note d'aisance technologique (0−100).
+openness_to_change	integer	NOT NULL CHECK (openness_to_change BETWEEN 0 AND 100)	Note d'ouverture au changement (0−100).
+decision_delay_days	integer	NOT NULL CHECK (decision_delay_days >= 0)	Délai de décision en jours.
+quality_requirement	integer	CHECK (quality_requirement BETWEEN 0 AND 100)	Exigence de qualité optionnelle (0−100, loi Beta).
+weekly_usage	integer	CHECK (weekly_usage >= 0)	Usage hebdomadaire optionnel (loi de Poisson).
+willingness_to_pay_f	numeric(12, 2)	NOT NULL CHECK (willingness_to_pay_f > 0)	Consentement à payer calculé en F CFA.
+Table 5 : simulation_validation_runs
+Archive l'exécution des tests de cohérence (pytest) pour auditer la validité statistique de chaque génération.
+
+Colonne	Type SQL	Contraintes / Défaut	Description
+id	uuid	PRIMARY KEY DEFAULT gen_random_uuid()	Identifiant du rapport de test.
+project_id	uuid	REFERENCES simulation_projects(id) ON DELETE CASCADE	Lien vers le projet.
+is_reproducible	boolean	NOT NULL	Résultat du test de graine fixe.
+bounds_respected	boolean	NOT NULL	Vérification des bornes [0,100], CAP>0, points≥1.
+means_within_2se	boolean	NOT NULL	Moyennes Beta à moins de 2 erreurs-types de la théorie.
+correlation_signs_valid	boolean	NOT NULL	Cohérence des signes pour $
+max_correlation_diff	numeric(5, 4)	NOT NULL	Écart maximal constaté entre matrice empirique et imposée (ex. : 0.19).
+demand_monotonic	boolean	NOT NULL	Vérification de la décroissance de la demande sur 10 prix testés.
+demand_curve_points	jsonb	NOT NULL	Points de la courbe de demande [{"prix": 50000, "part_acheteurs": 0.91}, ...].
+executed_at	timestamptz	DEFAULT now()	Horodatage du contrôle.
+Table 6 : ruxel_segment_exports
+Stocke les agrégats finaux prêts à être injectés dans le JSON clients_types du moteur Ruxel.
+
+Colonne	Type SQL	Contraintes / Défaut	Description
+id	uuid	PRIMARY KEY DEFAULT gen_random_uuid()	Identifiant unique de l'export.
+project_id	uuid	REFERENCES simulation_projects(id) ON DELETE CASCADE	Lien vers le projet.
+segment_id	uuid	REFERENCES target_segments(id) ON DELETE CASCADE	Lien vers le segment.
+median_wtp_f	numeric(12, 2)	NOT NULL	Consentement à payer médian du segment.
+price_elasticity	numeric(6, 3)	NOT NULL	Élasticité mesurée autour de la médiane du CAP (ex. : -1.55).
+sensibilite_prix	integer	NOT NULL CHECK (sensibilite_prix BETWEEN 0 AND 100)	Score normalisé : $\min(100, \text{round}(100 \times
+exigence	integer	CHECK (exigence BETWEEN 0 AND 100)	Score agrégé d'exigence (0−100).
+usage_semaine	numeric(8, 2)		Fréquence d'usage hebdomadaire agrégée.
+ruxel_json_payload	jsonb	NOT NULL	Objet JSON final conforme au contrat d'interface Ruxel.
